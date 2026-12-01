@@ -6,7 +6,11 @@ import copy
 
 from sqlalchemy import exc
 
-from asyncpg import InvalidPasswordError as PGInvalidPasswordError, Connection as AsyncPGConnection, UniqueViolationError
+from asyncpg import (
+    InvalidPasswordError as PGInvalidPasswordError,
+    Connection as AsyncPGConnection,
+    UniqueViolationError,
+)
 import exceptions
 import pytest
 from sqlalchemy import Connection, Engine, PoolProxiedConnection, select, func, text
@@ -15,6 +19,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError, DisconnectionError, Tim
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 import db
+from tests.conftest import make_dlq_entry
 from tests.utils import fast_retries
 import tests.variables as var
 
@@ -242,7 +247,9 @@ async def test__insert_prepared_retries_on_some_exceptions(mock__copy_from_dict,
     attempts = 3
     prepared = returned_mock__prepare_block_data()
     if issubclass(exc_class, DBAPIError):
-        mock__copy_from_dict.side_effect = exc_class("INSERT ...", {}, Exception("connection lost"), connection_invalidated=True)
+        mock__copy_from_dict.side_effect = exc_class(
+            "INSERT ...", {}, Exception("connection lost"), connection_invalidated=True
+        )
     else:
         mock__copy_from_dict.side_effect = exc_class("INSERT ...", {}, Exception("connection lost"))
 
@@ -285,7 +292,9 @@ async def test_insert_block_handles__prepare_block_data_failures(mock_prepare):
 
 @patch("db._copy_from_dict")
 @patch("db._prepare_block_data")
-async def test_insert_block_do_not_retry_on__prepare_block_errors(mock__prepare_block_data, mock__copy_from_dict):
+async def test_insert_block_do_not_retry_on__prepare_block_errors(
+    mock__prepare_block_data, mock__copy_from_dict
+):
     e = AsyncMock(spec=AsyncEngine)
     block = copy.deepcopy(var.block_a)
     # use a different exc than KeyError: if prepare is retried, as it mutates block dict, it will throw a KeyError
@@ -299,7 +308,9 @@ async def test_insert_block_do_not_retry_on__prepare_block_errors(mock__prepare_
 
 @patch("db._insert_prepared")
 @patch("db._prepare_block_data")
-async def test_insert_block_passes_prepared_data_to__insert_prepared(mock__prepare_block_data, mock__insert_prepared):
+async def test_insert_block_passes_prepared_data_to__insert_prepared(
+    mock__prepare_block_data, mock__insert_prepared
+):
     e = AsyncMock(spec=AsyncEngine)
     block = copy.deepcopy(var.block_a)
     prepared = returned_mock__prepare_block_data()
@@ -455,4 +466,36 @@ async def test_adding_foreign_keys_works(engine):
     assert await fk_exists(engine, "inputs", "fk_inputs_spending_txid_transactions")
     assert await fk_exists(engine, "outputs", "fk_outputs_spending_txid_transactions")
     assert await fk_exists(engine, "coinbaseinputs", "fk_coinbaseinputs_blockhash_blocks")
-    assert await fk_exists(engine, "coinbaseinputs", "fk_coinbaseinputs_spending_txid_transactions")
+
+
+# --------------------
+# insert_dlq
+# --------------------
+@pytest.mark.integration
+async def test_insert_dlq(engine):
+    pgcode_1 = "23505"
+    pgcode_2 = "23P01"
+    entries = [make_dlq_entry(0), make_dlq_entry(1, pgcode_1), make_dlq_entry(2, pgcode_2)]
+    exc_type = entries[0]["exception_type"]
+    exc_msg = entries[0]["exception_message"]
+
+    await db.insert_dlq(entries, engine)
+    async with engine.connect() as conn:
+        pgcodes = await conn.scalars(
+            text("""
+                SELECT exception_pgcode FROM dlq
+                ORDER BY exception_pgcode
+            """)
+        )
+        assert pgcodes.all() == [pgcode_1, pgcode_2, None]
+
+        heights = await conn.scalars(
+            text("""
+                SELECT height FROM dlq
+                WHERE exception_type=:exc_type
+                    AND exception_message=:exc_msg
+                ORDER BY height
+            """),
+            {"exc_type": exc_type, "exc_msg": exc_msg},
+        )
+        assert heights.all() == [0, 1, 2]

@@ -15,6 +15,7 @@ from sqlalchemy.engine import make_url
 
 import db
 import dlq
+from tests.conftest import queued_heights
 import tests.variables as var
 from tests.utils import fast_retries
 
@@ -58,7 +59,8 @@ async def kill_connection_on_insert(engine, table: str, times: int):
     async with engine.begin() as conn:
         await conn.execute(text("DROP SEQUENCE IF EXISTS kill_counter"))
         await conn.execute(text("CREATE SEQUENCE kill_counter"))
-        await conn.execute(text(f"""
+        await conn.execute(
+            text(f"""
             CREATE OR REPLACE FUNCTION kill_own_connection() RETURNS trigger AS $$
             BEGIN
                 IF nextval('kill_counter') <= {times} THEN
@@ -67,11 +69,14 @@ async def kill_connection_on_insert(engine, table: str, times: int):
                 END IF;
                 RETURN NULL;
             END $$ LANGUAGE plpgsql
-        """))
-        await conn.execute(text(f"""
+        """)
+        )
+        await conn.execute(
+            text(f"""
             CREATE TRIGGER kill_on_insert BEFORE INSERT ON {table}
             FOR EACH STATEMENT EXECUTE FUNCTION kill_own_connection()
-        """))
+        """)
+        )
 
 
 # --------------------
@@ -107,7 +112,7 @@ async def test_block_goes_to_dlq_when_connection_keeps_being_killed(engine, clea
     with dlq.add_to_deadletterqueue(H):
         await db.insert_block(copy.deepcopy(var.block_b), engine)
 
-    assert dlq.queue == [H]
+    assert queued_heights(dlq.queue) == [H]
     assert attempts() == db.INSERTION_RETRIES
     assert await count_rows(engine, db.Blocks) == 0
 
@@ -122,7 +127,7 @@ async def test_block_goes_to_dlq_when_postgres_is_unreachable(db_url, clear_dlq)
     finally:
         await e.dispose()
 
-    assert dlq.queue == [H]
+    assert queued_heights(dlq.queue) == [H]
     assert attempts() == db.INSERTION_RETRIES
 
 
@@ -132,5 +137,5 @@ async def test_block_goes_to_dlq_without_retry_on_duplicate_block(engine, clear_
     with dlq.add_to_deadletterqueue(H):
         await db.insert_block(copy.deepcopy(var.block_b), engine)
 
-    assert dlq.queue == [H]
+    assert queued_heights(dlq.queue) == [H]
     assert attempts() == 1

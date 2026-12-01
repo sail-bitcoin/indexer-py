@@ -8,8 +8,8 @@ import uvloop
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 import db
+import dlq
 from logger import setup_logging
-from dlq import add_to_deadletterqueue
 from semaphore_controller import SemaphoreController
 
 # Recording wall clock and cpu time for the execution
@@ -27,10 +27,12 @@ MAX_CONN = SEMAPHORE_INITIAL + SEMPAHORE_INCREASE
 MAX_CONN_KEEPALIVE = MAX_CONN
 
 
-async def process_block(sc: SemaphoreController, height: int, engine: AsyncEngine, db_semaphore: asyncio.Semaphore):
+async def process_block(
+    sc: SemaphoreController, height: int, engine: AsyncEngine, db_semaphore: asyncio.Semaphore
+):
     block_hash = None
     block = None
-    with add_to_deadletterqueue(height):
+    with dlq.add_to_deadletterqueue(height):
         block_hash = await sc.get_block_hash(height)
 
         async with sc.getblock_semaphore:
@@ -51,6 +53,8 @@ async def main():
     e = await db.set_up_db()
     sc = SemaphoreController(N_BLOCKS, SEMAPHORE_INITIAL, SEMPAHORE_INCREASE, MAX_CONN, MAX_CONN_KEEPALIVE)
     db_semaphore = asyncio.Semaphore(db.SA_POOL_SIZE)
+
+    dlq_writer = asyncio.create_task(dlq.dlq_writer(e))
     try:
         async with sc:
             await asyncio.gather(
@@ -58,6 +62,8 @@ async def main():
             )
         await db.add_foreign_keys(e)
     finally:
+        dlq.queue.shutdown()
+        await dlq_writer
         await e.dispose()
 
     if rec is not None:

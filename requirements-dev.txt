@@ -1,7 +1,8 @@
 -r requirements.txt
-respx
+pylint
 pytest
 pytest-asyncio
-pylint
+respx
+sqlalchemy[asyncio]
 testcontainers[postgres]
 yappi

@@ -6,7 +6,8 @@ from typing import cast
 import asyncpg
 import orjson
 from dotenv import load_dotenv
-from sqlalchemy import JSON, Column, Float, BigInteger, Integer, String, Table, text
+from sqlalchemy import JSON, Column, Float, BigInteger, Integer, String, Table, func, text
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError, TimeoutError as SATimeoutError
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncConnection, create_async_engine
@@ -173,6 +174,16 @@ class CoinbaseInputs(Base):
     locktime = Column(BigInteger)
     sequence = Column(BigInteger)
     coinbase = Column(String)
+
+
+class DeadLetterQueue(Base):
+    __tablename__ = "dlq"
+    height = Column(Integer, primary_key=True)
+    failed_at = Column(String)
+    attempts = Column(Integer)
+    exception_type = Column(String)
+    exception_pgcode = Column(String(5))
+    exception_message = Column(String)
 
 
 # --------------
@@ -349,3 +360,23 @@ async def insert_blocks(blocks: list[dict], e: AsyncEngine):
         return
     for block in blocks:
         await insert_block(block, e)
+
+
+async def insert_dlq(entries: list[dict], e: AsyncEngine):
+    """Upsert the DLQ entries into the dlq table, bumping attempts on an already failed height"""
+    entries = list({entry["height"]: entry for entry in entries}.values())
+    stmt = insert(DeadLetterQueue).values(entries)
+    # ON CONFLICT DO UPDATE can't touch the same row twice in one statement
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[DeadLetterQueue.height],
+        set_={
+            "failed_at": func.now(),
+            "attempts": DeadLetterQueue.attempts + 1,
+            "exception_type": stmt.excluded.exception_type,
+            "exception_pgcode": stmt.excluded.exception_pgcode,
+            "exception_message": stmt.excluded.exception_message,
+        },
+    )
+    async with e.begin() as conn:
+        await conn.execute(stmt)
+    logger.info("Stored %s block(s) to the dlq table.", len(entries))

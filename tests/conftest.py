@@ -1,6 +1,7 @@
 import os
 
 import pytest
+from asyncio import Queue
 from sqlalchemy import text
 from testcontainers.community.postgres import PostgresContainer
 
@@ -37,15 +38,32 @@ async def engine(db_url):
     e = await db.set_up_db()
     yield e
     async with e.begin() as conn:
-        await conn.execute(text("DROP TABLE IF EXISTS blocks, transactions, inputs, outputs, coinbaseinputs CASCADE"))
+        await conn.execute(
+            text("DROP TABLE IF EXISTS blocks, transactions, inputs, outputs, coinbaseinputs CASCADE")
+        )
     await e.dispose()
 
 
 # ------------
 # DLQ
 # ------------
+def make_dlq_entry(height: int, pgcode: str | None = None, exc: Exception | None = None) -> dict:
+    if exc is None:
+        exc = ValueError("error")
+    return {
+        "height": height,
+        "exception_type": type(exc).__name__,
+        "exception_pgcode": pgcode,
+        "exception_message": str(exc),
+    }
+
+
 @pytest.fixture
-def clear_dlq():
-    dlq.queue.clear()
-    yield
-    dlq.queue.clear()
+def clear_dlq(monkeypatch, tmp_path):
+    monkeypatch.setattr(dlq, "queue", Queue())
+    monkeypatch.setattr(dlq, "DLQ_FILE", tmp_path / "dlq.jsonl")
+    yield dlq.queue
+
+
+def queued_heights(q: Queue) -> list[int]:
+    return [q.get_nowait()["height"] for _ in range(q.qsize())]

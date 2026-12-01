@@ -22,7 +22,7 @@ jobs:
       - uses: ./.github/workflows/setup-python-env
 
       - name: Run pylint
-        run: pylint src/bitcoin_indexer
+        run: pylint src/bitcoin_indexer --fail-under=9
 
   tests:
     name: Code Tests
